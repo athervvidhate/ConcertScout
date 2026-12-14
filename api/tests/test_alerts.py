@@ -223,7 +223,7 @@ def test_the_time_reads_on_the_venues_clock_with_its_zone() -> None:
 
 def test_matching_reads_lineup_names_in_code() -> None:
     followed = [FollowedArtist(artist_key=alerts.normalize("CONTRACT  ARTIST"), name="x")]
-    found: Sequence[Concert] = alerts.matching(list(reversed(CONCERTS)), followed)
+    found: Sequence[Concert] = alerts.AlertPool(list(reversed(CONCERTS))).matching(followed)
     assert [c.id for c in found] == ["contract-one", "contract-three"]
 
 
@@ -314,3 +314,26 @@ def test_a_price_keeps_real_cents_and_a_sale_shows_only_while_ahead() -> None:
     assert alerts.on_sale(zoned, sale + dt.timedelta(minutes=1)) is None
     # Without the venue's zone the day could read wrong, so it stays out.
     assert alerts.on_sale(zoned.model_copy(update={"time_zone": None}), before) is None
+
+
+async def test_shared_place_scans_the_lineup_once_but_keeps_each_accounts_history(
+    stack: Stack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for user in (ALICE, BOB):
+        stack.person(user, f"{user}@example.com")
+        stack.alerts_on(user, PLACE, "Contract Artist")
+    stack.sent.append({"user_id": ALICE, "concert_id": "contract-one"})
+    normalize = alerts.normalize
+    checked: list[str] = []
+
+    def record(name: str) -> str:
+        checked.append(name)
+        return normalize(name)
+
+    monkeypatch.setattr(alerts, "normalize", record)
+    assert (await run(stack)).sent == 2
+    assert checked.count("Second Contract Artist") == 1
+    assert sorted((s["user_id"], s["concert_id"]) for s in stack.sent) == [
+        (user, item) for user in (ALICE, BOB) for item in ("contract-one", "contract-three")
+    ]

@@ -3,7 +3,7 @@ import datetime as dt
 import hashlib
 import logging
 from collections.abc import AsyncIterator, Coroutine, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import anyio
@@ -93,6 +93,10 @@ class Services:
     supabase_secret_key: SecretStr | None = None
     embedder: Embedder | None = None
 
+    recent_neighbours: similarity.RecentNeighbours = field(
+        default_factory=similarity.RecentNeighbours
+    )
+
     def embedding_sources(self) -> embeddings.Sources | None:
         """Where vectors are made and kept, or None while semantic retrieval is off."""
         if not (self.embedder and self.supabase and self.supabase_secret_key):
@@ -174,7 +178,11 @@ async def _find_taste(
 ) -> matching.Taste:
     seeds = await asyncio.gather(*(_resolve_seed(n, services) for n in reading.artists))
     neighbours = await similarity.find_neighbours(
-        services.listenbrainz, services.lastfm, services.redis, seeds
+        services.listenbrainz,
+        services.lastfm,
+        services.redis,
+        seeds,
+        recent=services.recent_neighbours,
     )
     extra = [SeedArtist(name=name) for name in names_only]
     return matching.Taste([*seeds, *extra], neighbours, reading.tags, reading.genres)
@@ -332,7 +340,7 @@ async def _filter_only_from_session(
     if not filtered:
         shortlist: list[matching.Candidate] = []
     elif session.has_taste:
-        taste = session.taste.to_taste()
+        taste = session.taste
         shortlist = matching.shortlist(
             matching.score_concerts(filtered, taste, session.artist_tags)
         )
@@ -582,10 +590,18 @@ async def _steps(
             if cobilled:
                 taste = replace(taste, cobilling=cobilled)
             raw_concerts = await concert_lookup
+            taste = matching.for_pool(taste, raw_concerts)
             concerts = refinement.apply_reading_filters(
                 raw_concerts, reading, exclude_artists=exclude_artists
             )
             yield _event("pool", PoolTotal(total=len(concerts)))
+
+            # The final partial batch can run while semantic retrieval finishes.
+            async def remaining_tags() -> dict[str, list[str]]:
+                tag_fetch.add(concerts)
+                return await tag_fetch.tags()
+
+            tags_lookup = start(remaining_tags()) if taste else None
             query_embedding = await query_lookup
             if semantic := await find_semantic(query_embedding, concerts):
                 taste = replace(taste, semantic=semantic)
@@ -596,9 +612,8 @@ async def _steps(
                     "status", Status(step="match", message="Matching Concerts to your Taste")
                 )
                 with telemetry.step("match"):
-                    # Most batches started while the pool was still arriving.
-                    tag_fetch.add(concerts)
-                    artist_tags = await tag_fetch.tags()
+                    # A semantic hit alone can also turn an empty Taste into a match.
+                    artist_tags = await tags_lookup if tags_lookup else await remaining_tags()
                     shortlist = matching.shortlist(
                         matching.score_concerts(concerts, taste, artist_tags)
                     )
@@ -625,13 +640,14 @@ async def _steps(
 
         if raw_concerts:
             sid = search_id or share.new_search_id()
-            listeners, venue_tiers = await sculpt.load_cached_metadata(services.redis, raw_concerts)
+            saved_pool = raw_concerts[: sculpt.MAX_POOL_SIZE]
+            listeners, venue_tiers = await sculpt.load_cached_metadata(services.redis, saved_pool)
             pool_session = sculpt.PoolSession(
                 reading=reading,
-                pool=raw_concerts[: sculpt.MAX_POOL_SIZE],
+                pool=saved_pool,
                 artist_tags=artist_tags,
                 query_embedding=query_embedding,
-                taste=sculpt.StoredTaste.from_taste(taste),
+                taste=taste,
                 grades=grades,
                 reasons={r.concert.id: r.reason for r in recommendations if r.reason},
                 artist_listeners=listeners,

@@ -9,6 +9,7 @@ group out.
 
 import asyncio
 import datetime as dt
+import hashlib
 import logging
 import math
 import re
@@ -24,6 +25,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from concert_scout import (
+    cache,
     clock,
     cobilling,
     embeddings,
@@ -141,6 +143,20 @@ class MemberMatch(BaseModel):
     badge: MatchBadge
     via: str | None = None
     matched_artist: str
+
+
+class GroupFit(BaseModel):
+    concert_id: str
+    everyone_fits: bool
+    member_matches: list[MemberMatch]
+    lineup_match: list[str]
+
+
+class GroupRanking(BaseModel):
+    """All eligible fits in order. Source facts and live votes stay in the room."""
+
+    effective: EffectiveConstraints
+    ranked: list[GroupFit]
 
 
 class GroupPick(BaseModel):
@@ -414,14 +430,12 @@ def score_group_concerts(
     room_end: dt.date | None = None,
     room_max_price: float | None = None,
     today: dt.date | None = None,
-    votes: Sequence[GroupVote] = (),
-    limit: int = MAX_RANKED_PICKS,
-) -> tuple[EffectiveConstraints, list[GroupPick]]:
+) -> GroupRanking:
     """Rank eligible Concerts by Nash social welfare across every member's hybrid Taste score."""
     effective = effective_constraints(room_start, room_end, room_max_price, members)
     eligible = filter_concerts(concerts, effective, today=today)
     if not eligible:
-        return effective, []
+        return GroupRanking(effective=effective, ranked=[])
 
     per_member: dict[str, dict[str, matching.Candidate]] = {}
     for member in members:
@@ -429,13 +443,7 @@ def score_group_concerts(
         scored = matching.score_concerts(eligible, taste, artist_tags)
         per_member[member.id] = {candidate.concert.id: candidate for candidate in scored}
 
-    votes_by_concert: dict[str, dict[str, VoteChoice]] = {}
-    valid_member_ids = {member.id for member in members}
-    for vote in votes:
-        if vote.member_id in valid_member_ids:
-            votes_by_concert.setdefault(vote.concert_id, {})[vote.member_id] = vote.vote
-
-    ranked_rows: list[tuple[tuple[float, int, float, dt.date, str], GroupPick]] = []
+    ranked_rows: list[tuple[tuple[float, int, float, dt.date, str], GroupFit]] = []
     for concert in eligible:
         scores: list[float] = []
         matches: list[MemberMatch] = []
@@ -467,24 +475,11 @@ def score_group_concerts(
         welfare = nash_welfare(scores) if members else NASH_EPSILON
         everyone_fits = bool(members) and all(score > 0 for score in scores)
 
-        member_votes = dict(votes_by_concert.get(concert.id, {}))
-        vote_counts: dict[VoteChoice, int] = {
-            "in": sum(1 for v in member_votes.values() if v == "in"),
-            "maybe": sum(1 for v in member_votes.values() if v == "maybe"),
-            "pass": sum(1 for v in member_votes.values() if v == "pass"),
-        }
-        consensus_in = len(members) >= 2 and all(
-            member_votes.get(member.id) == "in" for member in members
-        )
-
-        pick = GroupPick(
-            concert=concert,
+        pick = GroupFit(
+            concert_id=concert.id,
             everyone_fits=everyone_fits,
             member_matches=matches,
             lineup_match=lineup_names,
-            member_votes=member_votes,
-            vote_counts=vote_counts,
-            consensus_in=consensus_in,
         )
         sort_key = (
             -round(welfare, 9),
@@ -496,14 +491,43 @@ def score_group_concerts(
         ranked_rows.append((sort_key, pick))
 
     ranked_rows.sort(key=lambda pair: pair[0])
-    top = [pick for _, pick in ranked_rows[:limit]]
-    shown_ids = {pick.concert.id for pick in top}
-    # Keep any Concert that already received votes visible even if new joins shifted the cutoff.
-    for _, pick in ranked_rows[limit:]:
-        if pick.member_votes and pick.concert.id not in shown_ids:
-            top.append(pick)
-            shown_ids.add(pick.concert.id)
-    return effective, top
+    return GroupRanking(effective=effective, ranked=[pick for _, pick in ranked_rows])
+
+
+def tally_votes(
+    ranking: GroupRanking,
+    concerts: Sequence[Concert],
+    members: Sequence[GroupMember],
+    votes: Sequence[GroupVote],
+) -> list[GroupPick]:
+    """Votes never change fit. Keep voted Concerts visible even below the cutoff."""
+    votes_by_concert: dict[str, dict[str, VoteChoice]] = {}
+    valid_member_ids = {member.id for member in members}
+    for vote in votes:
+        if vote.member_id in valid_member_ids:
+            votes_by_concert.setdefault(vote.concert_id, {})[vote.member_id] = vote.vote
+
+    by_id = {c.id: c for c in concerts}
+    picks: list[GroupPick] = []
+    for position, fit in enumerate(ranking.ranked):
+        choices = votes_by_concert.get(fit.concert_id, {})
+        if position >= MAX_RANKED_PICKS and not choices:
+            continue
+        counts: dict[VoteChoice, int] = {"in": 0, "maybe": 0, "pass": 0}
+        for choice in choices.values():
+            counts[choice] += 1
+        picks.append(
+            GroupPick(
+                concert=by_id[fit.concert_id],
+                everyone_fits=fit.everyone_fits,
+                member_matches=fit.member_matches,
+                lineup_match=fit.lineup_match,
+                member_votes=choices,
+                vote_counts=counts,
+                consensus_in=len(members) >= 2 and counts["in"] == len(members),
+            )
+        )
+    return picks
 
 
 # ---------------------------------------------------------------------------
@@ -964,18 +988,29 @@ async def _assemble_state(
     services: Services,
     today: dt.date,
 ) -> GroupRoomState:
-    tastes, artist_tags = await _build_member_tastes(members, room.concerts, services)
-    effective, picks = score_group_concerts(
-        room.concerts,
-        members,
-        tastes,
-        artist_tags,
-        room_start=room.start_date,
-        room_end=room.end_date,
-        room_max_price=room.max_price,
-        today=today,
-        votes=votes,
-    )
+    # Every input to ranking except external signals is part of the digest. A vote
+    # can reuse the ranking, while a new day, member edit or changed pool cannot.
+    digest = hashlib.sha256(room.model_dump_json().encode())
+    digest.update(today.isoformat().encode())
+    for member in members:
+        digest.update(member.model_dump_json().encode())
+    key = f"group:ranking:{digest.hexdigest()}"
+    ranking = await cache.read(services.redis, key, GroupRanking)
+    if ranking is None:
+        tastes, artist_tags = await _build_member_tastes(members, room.concerts, services)
+        ranking = score_group_concerts(
+            room.concerts,
+            members,
+            tastes,
+            artist_tags,
+            room_start=room.start_date,
+            room_end=room.end_date,
+            room_max_price=room.max_price,
+            today=today,
+        )
+        ttl = min(dt.timedelta(minutes=1), room.expires_at - dt.datetime.now(dt.UTC))
+        if ttl >= dt.timedelta(seconds=1):
+            await cache.write(services.redis, key, ranking, ttl)
     return GroupRoomState(
         id=room.id,
         title=room.title,
@@ -983,9 +1018,9 @@ async def _assemble_state(
         start_date=room.start_date,
         end_date=room.end_date,
         max_price=room.max_price,
-        effective=effective,
+        effective=ranking.effective,
         members=list(members),
-        picks=picks,
+        picks=tally_votes(ranking, room.concerts, members, votes),
         pool_total=len(room.concerts),
         created_at=room.created_at,
         expires_at=room.expires_at,

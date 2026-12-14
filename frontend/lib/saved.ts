@@ -262,9 +262,14 @@ export function useDecisions(): Record<string, Decision> {
 
 /** A Concert with no known date stays, because it may still be ahead. */
 export function upcoming(saved: Recommendation[], now: Date): Recommendation[] {
-  return saved.filter(
-    ({ concert }) =>
-      !concert.date ||
-      concert.date >= dateIn(concert.time_zone ?? viewerZone(), now),
-  );
+  const days = new Map<string | undefined, string>();
+  return saved.filter(({ concert: { date, time_zone } }) => {
+    if (!date) return true;
+    let today = days.get(time_zone);
+    if (!today) {
+      today = dateIn(time_zone ?? viewerZone(), now);
+      days.set(time_zone, today);
+    }
+    return date >= today;
+  });
 }

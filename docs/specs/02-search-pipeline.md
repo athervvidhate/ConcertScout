@@ -67,7 +67,7 @@ JamBase lists clubs and small rooms that Ticketmaster misses. With `JBD_API_KEY`
 - The catalog covers the US for the next `JAMBASE_DAYS` days (default 90; the Developer plan allows 180). On November 7, 2026 the US held 14,706 events in the next 30 days and 34,632 in the next six months.
 - The first runs download each state once, 100 events a page, resuming at the next state on the following run. A state that does not fit in what is left of a run waits for the next one. Nine states, CA through GA, took 152 calls.
 - After that, each run asks for US events changed since the previous run (`dateModifiedFrom`, five minutes of overlap), then for the days newly inside the window. About 10,000 US events change in a week, roughly 15 pages a day.
-- Listings live in one Redis hash per one-degree grid cell and month. A Search reads the cells its radius touches, or every cell its state holds, and filters by distance. A month's hash expires a few days after it ends. Changed events move cell, and cancelled, postponed, online-only and removed events leave. A Search with no place does not read the catalog.
+- Listings live in one Redis hash per one-degree grid cell and month. A radius Search checks the Catalog’s cell index before reading monthly hashes, then filters by distance. A state Search reads the cells in the state index. A month's hash expires a few days after it ends. Changed events move cell, and cancelled, postponed, online-only and removed events leave. A Search with no place does not read the catalog.
 - One Redis lock allows a single writer. Before any catalog request, `/v3/quota` must leave headroom under 900 calls a month, so the Developer plan's 1,000 included calls never overflow. The quota check itself counts as a call. A run lasts at most 240 seconds and keeps the last 60 for MusicBrainz.
 - Reading a week near Los Angeles adds about 15 ms (p95 27 ms on a local Redis); a 90-day window, about 1,500 Concerts, adds about 50 ms (p95 160 ms).
 
@@ -103,9 +103,9 @@ Rules from the spike:
 - Weight a tag by its inverse frequency in the pool, so "shoegaze" counts far more than "pop".
 - Treat a Ticketmaster subgenre as narrow only if it holds under 30 Artists in the pool. "Pop" held 192 and was useless.
 - If ListenBrainz similar-artists fails, fall back to Last.fm `artist.getSimilar`, then to MusicBrainz tags. The ListenBrainz endpoint is an unsupported Labs API, so it needs a tested fallback.
-- Fetch tags in batches of 50 from the ListenBrainz metadata endpoint, starting each batch as soon as the pool has delivered 50 new Artists, so tagging overlaps the Ticketmaster pages. Matching waits only for the last batch. A Search with no Taste fetches no tags. Cache similarity and tags for 7 days.
+- Fetch tags in batches of 50 from the ListenBrainz metadata endpoint, starting each batch as soon as the pool has delivered 50 new Artists, so tagging overlaps the Ticketmaster pages. Matching waits only for the last batch. A Search with no Taste fetches no tags. Cache similarity and tags for 7 days. Each worker can reuse up to 32 complete two-hop ListenBrainz results for 60 seconds, keyed by the resolved Artist’s MusicBrainz ID and name. A failed batch or a Last.fm fallback stays eligible for an immediate retry.
 - Scale a hop by how close the neighbour is, as a share of the list's top score. Listening counts fall off fast, so one hop uses the square root.
-- Add up every two-hop path to an Artist, capped at 1. On the live Tyler Childers data a good neighbour had 5 or 6 paths and a miss such as Kim Petras had 1.
+- Once the pool is known, keep only neighbour groups that can match a Lineup by ID or normalized name. Keep all paths for a matching group, including alternate spellings. Add up every two-hop path to an Artist, capped at 1. On the live Tyler Childers data a good neighbour had 5 or 6 paths and a miss such as Kim Petras had 1.
 - Take seed tags from the MusicBrainz lookup, so tag matching needs no working similarity source. Without ListenBrainz at all, pool Artists have no tags and the seed, Last.fm and Ticketmaster genre signals remain.
 - Break ties by adding up every signal an Artist has.
 

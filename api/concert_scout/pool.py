@@ -17,6 +17,7 @@ from concert_scout.sources import musicbrainz, ticketmaster
 logger = logging.getLogger(__name__)
 
 CACHE_TTL = dt.timedelta(hours=6)
+IMPORT_CONCURRENCY = 4
 ELSEWHERE_SIZE = 12
 DEFAULT_WINDOW = dt.timedelta(days=180)
 
@@ -54,14 +55,49 @@ async def find_concert(client: httpx.AsyncClient, redis: Redis, concert_id: str)
     key = f"concert:{concert_id}"
     if cached := await cache.read(redis, key, Concert):
         return cached
+    return await _fetch_concert(client, redis, concert_id)
+
+
+async def _fetch_concert(client: httpx.AsyncClient, redis: Redis, concert_id: str) -> Concert:
     try:
         concert = await ticketmaster.find_concert(client, redis, concert_id)
     except ticketmaster.ConcertNotFound:
         raise ConcertNotFound from None
     except ticketmaster.TicketmasterError as exc:
         raise SourceUnavailable(str(exc)) from None
-    await cache.write(redis, key, concert, CACHE_TTL)
+    await cache.write(redis, f"concert:{concert_id}", concert, CACHE_TTL)
     return concert
+
+
+async def for_import(
+    client: httpx.AsyncClient, redis: Redis, ids: Sequence[str]
+) -> list[Concert | None]:
+    """Read guest saves in order. Only source lookups need a concurrency slot."""
+    keys = {
+        cid: f"concert:{cid}"
+        for cid in ids
+        if not catalog.holds(cid) and not underground.holds(cid)
+    }
+    cached = await cache.read_many(redis, list(keys.values()), Concert)
+    gate = asyncio.Semaphore(IMPORT_CONCURRENCY)
+
+    async def lookup(cid: str) -> Concert | None:
+        async with gate:
+            try:
+                if cid in keys:
+                    return await _fetch_concert(client, redis, cid)
+                return await find_concert(client, redis, cid)
+            except (ConcertNotFound, SourceUnavailable):
+                return None
+
+    found: dict[str, Concert | None] = {
+        cid: cached[key] for cid, key in keys.items() if key in cached
+    }
+    missing = [cid for cid in ids if cid not in found]
+    if missing:
+        results = await asyncio.gather(*(lookup(cid) for cid in missing))
+        found.update(zip(missing, results, strict=True))
+    return [found[cid] for cid in ids]
 
 
 def date_window(
@@ -218,21 +254,36 @@ def merge_sources(primary: Sequence[Concert], extra: Sequence[Concert]) -> list[
     without a photo takes its duplicate's.
     """
     merged = list(primary)
+    if not extra:
+        return merged
+    # An unbilled listing can only use the title index. Build the Artist
+    # index just for days with a billed listing from a secondary source.
+    billed_dates = {c.date for c in extra if c.artists}
+    unbilled_dates = {c.date for c in extra if not c.artists}
     by_artist: dict[tuple[dt.date, str], list[int]] = {}
     by_date: dict[dt.date, list[int]] = {}
+
+    rooms: dict[str | None, set[str]] = {}
+
+    def venue_words(venue: str | None) -> set[str]:
+        if venue not in rooms:
+            rooms[venue] = _venue_words(venue)
+        return rooms[venue]
 
     def index(at: int, concert: Concert) -> None:
         if concert.date is None:
             return
-        by_date.setdefault(concert.date, []).append(at)
-        for artist in concert.artists:
-            by_artist.setdefault((concert.date, normalize(artist.name)), []).append(at)
+        if concert.date in unbilled_dates:
+            by_date.setdefault(concert.date, []).append(at)
+        if concert.date in billed_dates:
+            for artist in concert.artists:
+                by_artist.setdefault((concert.date, normalize(artist.name)), []).append(at)
 
     for at, concert in enumerate(merged):
         index(at, concert)
 
     for concert in extra:
-        words = _venue_words(concert.venue)
+        words = venue_words(concert.venue)
         same: int | None = None
         if concert.date and words:
             if concert.artists:
@@ -247,7 +298,7 @@ def merge_sources(primary: Sequence[Concert], extra: Sequence[Concert]) -> list[
                     (
                         at
                         for at in matches
-                        if words & _venue_words(merged[at].venue)
+                        if words & venue_words(merged[at].venue)
                         and _same_set(concert.time, merged[at].time)
                     ),
                     None,
@@ -257,7 +308,7 @@ def merge_sources(primary: Sequence[Concert], extra: Sequence[Concert]) -> list[
                     (
                         at
                         for at in by_date.get(concert.date, [])
-                        if (shared := words & _venue_words(merged[at].venue))
+                        if (shared := words & venue_words(merged[at].venue))
                         and _same_set(concert.time, merged[at].time)
                         and _same_title(concert.name, merged[at].name, shared)
                     ),

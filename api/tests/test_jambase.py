@@ -86,6 +86,7 @@ def test_a_festival_keeps_its_name_and_poster_over_its_first_performer() -> None
     assert not lodge()[0].concert.festival
 
 
+@pytest.mark.usefixtures("november_catalog_clock")
 async def test_search_reads_nearby_cells_and_state_without_provider_http(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -113,6 +114,7 @@ async def test_search_reads_nearby_cells_and_state_without_provider_http(
     assert await catalog.concerts_near(redis, LA, None, None, later) == []
 
 
+@pytest.mark.usefixtures("november_catalog_clock")
 async def test_moved_cancelled_and_removed_events_leave_their_old_cell() -> None:
     redis = FakeAsyncRedis()
     rows = lodge()
@@ -217,6 +219,7 @@ def vendor(
     return httpx.MockTransport(respond)
 
 
+@pytest.mark.usefixtures("november_catalog_clock")
 async def test_first_run_downloads_every_state_then_runs_only_change_and_window_queries() -> None:
     records = captured("jambase-lodge.json")["events"]
     requests: list[httpx.Request] = []
@@ -289,6 +292,7 @@ async def test_large_state_waits_for_a_run_that_can_afford_it() -> None:
     assert calls.used == 1
 
 
+@pytest.mark.usefixtures("november_catalog_clock")
 async def test_a_saved_catalog_concert_reads_its_facts_from_the_catalog() -> None:
     redis = FakeAsyncRedis()
     first = (await stored(redis))[0]
@@ -296,3 +300,20 @@ async def test_a_saved_catalog_concert_reads_its_facts_from_the_catalog() -> Non
         assert await pool.find_concert(client, redis, first.id) == first
         with pytest.raises(pool.ConcertNotFound):
             await pool.find_concert(client, redis, "jambase:0")
+
+
+@pytest.mark.usefixtures("november_catalog_clock")
+async def test_unplaced_listing_leaves_the_catalog_without_comparing_whole_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis = FakeAsyncRedis()
+    rows = lodge()
+    await catalog.store(redis, rows, [], TODAY)
+    missing = rows[-1].model_copy(update={"latitude": None})
+
+    def unexpected(*_: object) -> bool:
+        raise AssertionError("Placement depends only on date and coordinates")
+
+    monkeypatch.setattr(jambase.Listing, "__eq__", unexpected)
+    assert await catalog.store(redis, [*rows[:-1], missing], [], TODAY) == len(rows) - 1
+    assert await catalog.find(redis, missing.concert.id) is None
