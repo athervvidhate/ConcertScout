@@ -4,7 +4,8 @@ import math
 import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from typing import Literal
 
 from pydantic import BaseModel
@@ -140,35 +141,66 @@ def usable_tags(tags: Iterable[str]) -> set[str]:
     return {tag for tag in clean if tag not in BLOCKED_TAGS and not ERA_TAG.fullmatch(tag)}
 
 
+# Only public similarity results use this bounded cache. The same neighbours
+# recur along different paths, and between Searches in nearby cities.
+_neighbour_name = lru_cache(maxsize=16384)(normalize)
+
+
+def for_pool(taste: Taste, concerts: Sequence[Concert]) -> Taste:
+    """Keep every path that could affect this pool or a later subset of it.
+
+    Two-hop paths add by ID before the strongest spelling is picked. If even
+    one alias can match, retain the whole group, including weaker spellings.
+    """
+    if not taste.neighbours:
+        return taste
+    keys: set[str] = set()
+    for concert in concerts:
+        for artist in concert.artists:
+            if artist.mbid:
+                keys.add(artist.mbid)
+            keys.add(normalize(artist.name))
+    groups = keys | {n.mbid for n in taste.neighbours if n.mbid and _neighbour_name(n.name) in keys}
+    return replace(
+        taste,
+        neighbours=[n for n in taste.neighbours if (n.mbid or _neighbour_name(n.name)) in groups],
+    )
+
+
 def score_concerts(
     concerts: Sequence[Concert], taste: Taste, artist_tags: Mapping[str, Sequence[str]]
 ) -> list[Candidate]:
     """Each Concert with the best match in its Lineup, keeping the order they came in."""
     lineups = [artist for concert in concerts for artist in concert.artists]
-    tags = {a.mbid: usable_tags(artist_tags.get(a.mbid, [])) for a in lineups if a.mbid}
+    mbids = dict.fromkeys(a.mbid for a in lineups if a.mbid)
+    tags = {mbid: usable_tags(artist_tags.get(mbid, ())) for mbid in mbids}
+    keys = {name: normalize(name) for name in dict.fromkeys(a.name for a in lineups)}
     known = _known_artists(taste)
     cobilled = _cobilled_artists(taste)
     weights = _tag_weights(tags)
     tag_sets = _tag_sets(taste, weights)
-    genres = _wanted_genres(lineups, taste, known)
-    sizes = Counter(a.subgenre for a in {_key(a): a for a in lineups}.values() if a.subgenre)
+    genres = _wanted_genres(lineups, taste, known, keys)
+    unique = {a.mbid or keys[a.name]: a for a in lineups}
+    sizes = Counter(a.subgenre for a in unique.values() if a.subgenre)
 
     def best(artist: Artist) -> Match | None:
+        key = keys[artist.name]
         options = [
-            _known_match(artist, known),
-            _cobilled_match(artist, cobilled),
-            _semantic_match(artist, taste.semantic),
-            _tag_match(artist, tags.get(artist.mbid or "", set()), tag_sets, weights),
-            _genre_match(artist, genres, sizes),
+            _known_match(artist, key, known),
+            cobilled.get(key),
+            _semantic_match(artist, taste.semantic.get(key)),
+            _tag_match(artist, tags[artist.mbid], tag_sets, weights)
+            if artist.mbid and tag_sets
+            else None,
+            _genre_match(artist, genres, sizes) if genres else None,
         ]
-        matches = [m for m in options if m]
-        top = max(matches, key=lambda m: m.score, default=None)
-        return top and top.model_copy(update={"support": sum(m.score for m in matches)})
+        return _strongest(artist, options)
 
     def candidate(concert: Concert) -> Candidate:
         matches = [m for m in map(best, concert.artists) if m]
-        fits = sorted((m for m in matches if _fits(m)), key=_rank, reverse=True)
-        if concert.festival and fits:
+        if concert.festival and (
+            fits := sorted((m for m in matches if _fits(m)), key=_rank, reverse=True)
+        ):
             # The first Artist named is the one the reason describes.
             names = list(dict.fromkeys(m.artist for m in fits))
             return Candidate(concert=concert, match=fits[0], lineup_match=names)
@@ -193,7 +225,9 @@ def notable(concerts: Sequence[Concert]) -> list[Candidate]:
             artist = concert.artists[0]
             if artist.mbid or artist.source_id:
                 firsts.setdefault(normalize(artist.name), concert)
-    return [Candidate(concert=concert) for concert in list(firsts.values())[:SHORTLIST_SIZE]]
+                if len(firsts) == SHORTLIST_SIZE:
+                    break
+    return [Candidate(concert=concert) for concert in firsts.values()]
 
 
 def candidate_names(candidates: Sequence[Candidate]) -> list[str]:
@@ -217,8 +251,32 @@ def _rank(match: Match | None) -> tuple[float, float]:
     return (match.score, match.support) if match else (0, 0)
 
 
-def _key(artist: Artist) -> str:
-    return artist.mbid or normalize(artist.name)
+def _strongest(artist: Artist, options: Sequence[Match | None]) -> Match | None:
+    matches = [m for m in options if m]
+    if not matches:
+        return None
+    top = max(matches, key=lambda m: m.score)
+    return top.model_copy(update={"artist": artist.name, "support": sum(m.score for m in matches)})
+
+
+def matched_lineups(concerts: Sequence[Concert], taste: Taste) -> list[Candidate]:
+    """For You uses Artist identities only. Skip genre, tag and vector work and unmatched rows."""
+    known = _known_artists(taste)
+    cobilled = _cobilled_artists(taste)
+    found: list[Candidate] = []
+    for concert in concerts:
+        best: Match | None = None
+        for artist in concert.artists:
+            key = normalize(artist.name)
+            direct = _known_match(artist, key, known)
+            peer = cobilled.get(key)
+            if direct or peer:
+                match = _strongest(artist, (direct, peer))
+                if best is None or _rank(match) > _rank(best):
+                    best = match
+        if best:
+            found.append(Candidate(concert=concert, match=best))
+    return found
 
 
 def _known_artists(taste: Taste) -> dict[str, Match]:
@@ -252,10 +310,9 @@ def _known_artists(taste: Taste) -> dict[str, Match]:
     return known
 
 
-def _known_match(artist: Artist, known: Mapping[str, Match]) -> Match | None:
+def _known_match(artist: Artist, key: str, known: Mapping[str, Match]) -> Match | None:
     # ID first: a name can belong to two Artists, so it only counts when the ID has nothing.
-    match = (artist.mbid and known.get(artist.mbid)) or known.get(normalize(artist.name))
-    return match.model_copy(update={"artist": artist.name}) if match else None
+    return (artist.mbid and known.get(artist.mbid)) or known.get(key)
 
 
 def _cobilled_artists(taste: Taste) -> dict[str, Match]:
@@ -285,14 +342,8 @@ def _cobilled_artists(taste: Taste) -> dict[str, Match]:
     return cobilled
 
 
-def _cobilled_match(artist: Artist, cobilled: Mapping[str, Match]) -> Match | None:
-    match = cobilled.get(normalize(artist.name))
-    return match.model_copy(update={"artist": artist.name}) if match else None
-
-
-def _semantic_match(artist: Artist, semantic: Mapping[str, float]) -> Match | None:
+def _semantic_match(artist: Artist, cosine: float | None) -> Match | None:
     """Cosine similarity above the floor, stretched so the floor scores 0 and a twin scores 1."""
-    cosine = semantic.get(normalize(artist.name))
     if cosine is None or cosine < SEMANTIC_FLOOR:
         return None
     score = SEMANTIC_WEIGHT * min(1.0, (cosine - SEMANTIC_FLOOR) / (1 - SEMANTIC_FLOOR))
@@ -312,7 +363,7 @@ def _tag_sets(taste: Taste, weights: Mapping[str, float]) -> list[tuple[str | No
     sets: list[tuple[str | None, set[str]]]
     sets = [(seed.name, usable_tags(seed.tags)) for seed in taste.seeds]
     sets.append((None, usable_tags(taste.tags)))
-    return [(via, tags & weights.keys()) for via, tags in sets]
+    return [(via, wanted) for via, tags in sets if (wanted := tags & weights.keys())]
 
 
 def _tag_match(
@@ -336,9 +387,13 @@ def _tag_match(
     return best
 
 
-def _wanted_genres(lineups: Sequence[Artist], taste: Taste, known: Mapping[str, Match]) -> set[str]:
+def _wanted_genres(
+    lineups: Sequence[Artist], taste: Taste, known: Mapping[str, Match], keys: Mapping[str, str]
+) -> set[str]:
     """Genres named by the Taste's tags or reported for a seed playing in the pool."""
-    seeds = [a for a in lineups if (m := _known_match(a, known)) and m.signal == "seed"]
+    seeds = [
+        a for a in lineups if (m := _known_match(a, keys[a.name], known)) and m.signal == "seed"
+    ]
     reported = {genre for a in seeds for genre in (a.genre, a.subgenre) if genre}
     tags = [tag for seed in taste.seeds for tag in seed.tags] + list(taste.tags)
     return {name.casefold() for name in reported} | usable_tags([*tags, *taste.genres])

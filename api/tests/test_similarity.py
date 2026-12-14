@@ -51,3 +51,41 @@ async def test_one_hop_stops_after_the_first_lookup(monkeypatch: pytest.MonkeyPa
         found = await similarity.find_neighbours(client, None, FakeAsyncRedis(), [SEED], hops=1)
     assert [(n.name, n.hops) for n in found] == [("Near", 1)]
     lookup.assert_awaited_once()
+
+
+async def test_only_complete_two_hop_results_are_reused_for_one_minute(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    later = SimilarArtist(name="Later", mbid="later", score=0.5)
+    lookup = AsyncMock(
+        side_effect=[
+            [NEAR],
+            listenbrainz.ListenBrainzError("down"),
+            [NEAR],
+            [later],
+            [NEAR],
+            [NEAR],
+            [],
+        ]
+    )
+    monkeypatch.setattr(listenbrainz, "similar_artists", lookup)
+    now = 10.0
+    monkeypatch.setattr(similarity, "monotonic", lambda: now)
+    recent = similarity.RecentNeighbours()
+    redis = FakeAsyncRedis()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(forbidden_http)) as client:
+
+        async def both() -> list[similarity.Neighbour]:
+            return await similarity.find_neighbours(client, None, redis, [SEED], recent=recent)
+
+        assert [n.name for n in await both()] == ["Near"]
+        assert [n.name for n in await both()] == ["Near", "Later"]
+        assert [n.name for n in await both()] == ["Near", "Later"]
+        assert lookup.await_count == 4
+        direct = await similarity.find_neighbours(
+            client, None, redis, [SEED], hops=1, recent=recent
+        )
+        assert [n.name for n in direct] == ["Near"]
+        now += 61
+        assert [n.name for n in await both()] == ["Near"]
+        assert lookup.await_count == 7

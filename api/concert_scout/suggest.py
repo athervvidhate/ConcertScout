@@ -7,12 +7,14 @@ import logging
 import re
 from collections import defaultdict
 from collections.abc import Sequence
+from functools import lru_cache
 from typing import Any
 
 import httpx
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter, ValidationError
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
+from redis.typing import EncodableT, FieldT
 
 from concert_scout import cache, catalog, limits
 from concert_scout.models import SeedArtist, SimilarArtist, Text
@@ -40,7 +42,10 @@ CATALOG_INDEX_TTL = dt.timedelta(hours=12)
 CATALOG_INDEX_CELLS = 12
 CATALOG_INDEX_LIMIT = 2500
 CATALOG_WINDOW_DAYS = 90
-COBILLING_INDEX_KEY = "suggest:catalog:cobilling"
+COBILLING_INDEX_KEY = "suggest:catalog:peers"
+# Empty names never enter the index. This field distinguishes an unknown Artist from expiry.
+_READY = ""
+_PEERS = TypeAdapter(list[SimilarArtist])
 COBILLING_MAX_LINEUP = 15
 COBILLING_PEERS_PER_ARTIST = 12
 
@@ -59,10 +64,6 @@ class ArtistSuggestions(BaseModel):
 
 class _CatalogIndex(BaseModel):
     names: list[str]
-
-
-class _CoBillingIndex(BaseModel):
-    peers: dict[str, list[SimilarArtist]]
 
 
 def parse_names(raw: Sequence[str]) -> list[str]:
@@ -191,29 +192,61 @@ async def _build_catalog_indexes(redis: Redis) -> tuple[list[str], dict[str, lis
 
     if names:
         await cache.write(redis, CATALOG_INDEX_KEY, _CatalogIndex(names=names), CATALOG_INDEX_TTL)
-        await cache.write(
-            redis, COBILLING_INDEX_KEY, _CoBillingIndex(peers=peers), CATALOG_INDEX_TTL
-        )
+        rows: dict[FieldT, EncodableT] = {key: _PEERS.dump_json(row) for key, row in peers.items()}
+        rows[_READY] = "1"
+        try:
+            # Replace the entire hash atomically so Artists that left the Catalog disappear.
+            async with redis.pipeline(transaction=True) as pipe:
+                pipe.delete(COBILLING_INDEX_KEY)
+                pipe.hset(COBILLING_INDEX_KEY, mapping=rows)
+                pipe.expire(COBILLING_INDEX_KEY, CATALOG_INDEX_TTL)
+                await pipe.execute()
+        except RedisError as exc:
+            logger.warning("Co-billing cache write failed: %s", type(exc).__name__)
     return names, peers
 
 
-async def catalog_artists(redis: Redis) -> list[str]:
-    """Cached touring Artist names from the JamBase Catalog."""
-    if cached := await cache.read(redis, CATALOG_INDEX_KEY, _CatalogIndex):
-        return cached.names
+@lru_cache(maxsize=1)
+def _spellings(raw: bytes) -> list[tuple[str, str]]:
+    """Reuse the normalized public Catalog only while its Redis value is unchanged."""
+    return [(normalize(name), name) for name in _CatalogIndex.model_validate_json(raw).names]
+
+
+async def catalog_artists(redis: Redis) -> list[tuple[str, str]]:
+    """Normalized and display spellings in popularity order."""
+    try:
+        if raw := await redis.get(CATALOG_INDEX_KEY):
+            return _spellings(raw)
+    except (RedisError, ValidationError) as exc:
+        logger.warning("Catalog spellings unavailable: %s", type(exc).__name__)
     names, _ = await _build_catalog_indexes(redis)
-    return names
+    return [(normalize(name), name) for name in names]
 
 
-async def cobilling_peers(redis: Redis, name: str) -> list[SimilarArtist]:
-    """Co-billed peers from the cached Catalog Lineups (empty when no Catalog data exists)."""
-    key = normalize(name)
-    if not key:
-        return []
-    if cached := await cache.read(redis, COBILLING_INDEX_KEY, _CoBillingIndex):
-        return cached.peers.get(key, [])
-    _, peers = await _build_catalog_indexes(redis)
-    return peers.get(key, [])
+class _CatalogPeers:
+    """Concurrent picks in one request share a single rebuild, even for an empty Catalog."""
+
+    def __init__(self, redis: Redis) -> None:
+        self.redis = redis
+        self.lock = asyncio.Lock()
+        self.rebuilt: dict[str, list[SimilarArtist]] | None = None
+
+    async def for_artist(self, name: str) -> list[SimilarArtist]:
+        key = normalize(name)
+        if not key:
+            return []
+        if self.rebuilt is not None:
+            return self.rebuilt.get(key, [])
+        try:
+            ready, row = await self.redis.hmget(COBILLING_INDEX_KEY, [_READY, key])
+            if ready:
+                return _PEERS.validate_json(row) if row is not None else []
+        except (RedisError, ValidationError) as exc:
+            logger.warning("Co-billing cache read failed: %s", type(exc).__name__)
+        async with self.lock:
+            if self.rebuilt is None:
+                _, self.rebuilt = await _build_catalog_indexes(self.redis)
+            return self.rebuilt.get(key, [])
 
 
 def _match_rank(norm_name: str, norm_query: str) -> int | None:
@@ -244,8 +277,10 @@ async def suggest_artists(
 
     local_names = await catalog_artists(services.redis)
     catalog_hits: list[tuple[int, int, str]] = []
-    for index, name in enumerate(local_names):
-        rank = _match_rank(normalize(name), norm_q)
+    for index, (key, name) in enumerate(local_names):
+        if norm_q not in key:
+            continue
+        rank = _match_rank(key, norm_q)
         if rank is not None:
             catalog_hits.append((rank, index, name))
     catalog_hits.sort(key=lambda item: (item[0], item[1]))
@@ -300,7 +335,7 @@ def _normalize_scores(artists: Sequence[SimilarArtist]) -> list[tuple[SimilarArt
 
 
 async def _seed_related(
-    seed_name: str, services: Services
+    seed_name: str, services: Services, peers: _CatalogPeers
 ) -> list[tuple[SimilarArtist, float, float]]:
     """Fetch 1-hop related Artists for one seed from ListenBrainz, Co-Billing, and Last.fm."""
     try:
@@ -318,7 +353,7 @@ async def _seed_related(
         except listenbrainz.ListenBrainzError as exc:
             logger.warning("ListenBrainz related lookup failed: %s", exc)
 
-    co_billed = await cobilling_peers(services.redis, resolved.name)
+    co_billed = await peers.for_artist(resolved.name)
 
     lastfm_similar: list[SimilarArtist] = []
     if not lb_similar and services.lastfm:
@@ -352,11 +387,12 @@ async def related_artists(
     # The picker sends its newest picks first, so follow-up chips react to the latest taps. A pick
     # with no related Artists doesn't count, so a few obscure taps can't empty the chips.
     groups: list[list[tuple[SimilarArtist, float, float]]] = []
+    peers = _CatalogPeers(services.redis)
     for start in range(0, len(parsed), MAX_SEED_LOOKUPS):
         if len(groups) >= MAX_SEED_LOOKUPS:
             break
         batch = parsed[start : start + MAX_SEED_LOOKUPS]
-        found = await asyncio.gather(*(_seed_related(seed, services) for seed in batch))
+        found = await asyncio.gather(*(_seed_related(seed, services, peers) for seed in batch))
         groups.extend(group for group in found if group)
     groups = groups[:MAX_SEED_LOOKUPS]
 

@@ -17,7 +17,7 @@ When a Search finishes with a Concert pool:
   - `pool`: the normalized list of source `Concert` records fetched for that place/window (capped at 1,500 Concerts)
   - `artist_tags`: the already-fetched ListenBrainz tags for pool Artists
   - `query_embedding`: the 512d query vector (when Hybrid Retrieval is active)
-  - `taste`: seed Artists, ListenBrainz neighbours, and Co-Billing peers
+  - `taste`: seed Artists, all similarity paths to Artists who can match the Search pool, and Co-Billing peers
   - `grades`: map of `concert_id -> int` already graded by Jev in this session (so untouched candidates are never re-billed)
 - Never store visitor coordinates, IP addresses, or Spotify OAuth data in the session.
 

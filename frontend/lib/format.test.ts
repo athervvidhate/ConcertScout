@@ -120,3 +120,13 @@ describe("dateIn", () => {
     expect(dateIn("America/New_York", moment)).toBe("2026-11-07");
   });
 });
+
+it("uses each Concert's own daylight saving offset and currency across repeated renders", () => {
+  const concert = { id: "show", name: "Show", artists: [], url: "https://example.com", time: "19:00", time_zone: "America/New_York" };
+  expect(formatConcertTime({ ...concert, date: "2027-01-15" }, "UTC")).toBe("7:00 PM EST");
+  expect(formatConcertTime({ ...concert, date: "2027-07-15" }, "UTC")).toBe("7:00 PM EDT");
+  const price = { min: 15, max: 15, currency: "USD" };
+  expect(formatPrice(price, true)).toBe("$15");
+  expect(formatPrice({ ...price, currency: "GBP" }, true)).toBe("£15");
+  expect(formatPrice(price)).toBe("$15.00");
+});

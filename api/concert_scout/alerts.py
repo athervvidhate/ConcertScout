@@ -12,6 +12,7 @@ import secrets
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Annotated, Literal
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -73,25 +74,39 @@ def _matches_venue(concert: Concert, venue_keys: set[str]) -> bool:
     )
 
 
-def matching(
-    concerts: Sequence[Concert],
-    followed: Sequence[FollowedArtist],
-    followed_venues: Sequence[FollowedVenue] = (),
-) -> list[Concert]:
-    """Concerts matching a Followed Artist or Followed Venue, deduplicated and soonest first."""
-    artist_keys = {artist.artist_key for artist in followed}
-    venue_keys = {venue.venue_key for venue in followed_venues}
-    seen: set[str] = set()
-    found: list[Concert] = []
-    for concert in concerts:
-        if concert.id in seen:
-            continue
-        by_artist = any(normalize(a.name) in artist_keys for a in concert.artists)
-        by_venue = _matches_venue(concert, venue_keys)
-        if by_artist or by_venue:
-            seen.add(concert.id)
-            found.append(concert)
-    return sorted(found, key=lambda c: (c.date or dt.date.max, c.time or dt.time.min))
+class AlertPool:
+    """Index one Alert place once. Positions preserve source order when dates tie."""
+
+    def __init__(self, concerts: Sequence[Concert]) -> None:
+        self.concerts = concerts
+        self.by_artist: dict[str, list[int]] = {}
+        for position, concert in enumerate(concerts):
+            for artist in concert.artists:
+                self.by_artist.setdefault(normalize(artist.name), []).append(position)
+
+    @cached_property
+    def by_venue(self) -> dict[str, list[int]]:
+        index: dict[str, list[int]] = {}
+        for position, concert in enumerate(self.concerts):
+            if concert.venue:
+                index.setdefault(venues.venue_key(concert.venue, concert.city), []).append(position)
+                if concert.city:
+                    index.setdefault(normalize(concert.venue), []).append(position)
+        return index
+
+    def matching(
+        self,
+        followed: Sequence[FollowedArtist],
+        followed_venues: Sequence[FollowedVenue] = (),
+    ) -> list[Concert]:
+        positions = {i for a in followed for i in self.by_artist.get(a.artist_key, ())}
+        for venue in followed_venues:
+            positions.update(self.by_venue.get(venue.venue_key, ()))
+        found: dict[str, Concert] = {}
+        for i in sorted(positions):
+            concert = self.concerts[i]
+            found.setdefault(concert.id, concert)
+        return sorted(found.values(), key=lambda c: (c.date or dt.date.max, c.time or dt.time.min))
 
 
 def _as_utc(moment: dt.datetime) -> dt.datetime:
@@ -615,11 +630,12 @@ async def _collect_followed(
             logger.warning("Alert pool failed: %s", type(exc).__name__)
             continue
         places += 1
+        index = AlertPool(concerts)
         for account in group:
             told = sent.get(account.user_id, set())
             artists = followed.get(account.user_id, [])
             account_venues = followed_venues.get(account.user_id, [])
-            new = [c for c in matching(concerts, artists, account_venues) if c.id not in told]
+            new = [c for c in index.matching(artists, account_venues) if c.id not in told]
             if not new:
                 continue
             artist_keys = {a.artist_key for a in artists}

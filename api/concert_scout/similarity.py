@@ -1,6 +1,8 @@
 import asyncio
 import logging
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
+from time import monotonic
 from typing import Literal
 
 import httpx
@@ -21,12 +23,38 @@ MAX_CONCURRENT = 8
 type Lookup = Callable[[SeedArtist | SimilarArtist], Awaitable[list[SimilarArtist]]]
 
 
+class RecentNeighbours:
+    """Short per-worker reuse of complete, public ListenBrainz results for one Artist."""
+
+    def __init__(self) -> None:
+        self._entries: OrderedDict[tuple[str, str], tuple[float, list[Neighbour]]] = OrderedDict()
+
+    def get(self, key: tuple[str, str]) -> list[Neighbour] | None:
+        if entry := self._entries.get(key):
+            expires, paths = entry
+            if expires > monotonic():
+                self._entries.move_to_end(key)
+                return paths
+            del self._entries[key]
+        return None
+
+    def put(self, key: tuple[str, str], paths: list[Neighbour]) -> None:
+        # A popular Artist can have 1,600 paths. Bound both the row and worker size.
+        if len(paths) <= 1600:
+            self._entries[key] = (monotonic() + 60, paths)
+            self._entries.move_to_end(key)
+            if len(self._entries) > 32:
+                self._entries.popitem(last=False)
+
+
 async def find_neighbours(
     listenbrainz_client: httpx.AsyncClient,
     lastfm_client: httpx.AsyncClient | None,
     redis: Redis,
     seeds: Sequence[SeedArtist],
     hops: Literal[1, 2] = 2,
+    *,
+    recent: RecentNeighbours | None = None,
 ) -> list[Neighbour]:
     """Every seed's neighbours at one hop, or at one and two. A failure only leaves a seed with
     fewer."""
@@ -48,7 +76,7 @@ async def find_neighbours(
 
         lookups.append(from_lastfm)
 
-    found = await asyncio.gather(*(_neighbours(seed, lookups, hops) for seed in seeds))
+    found = await asyncio.gather(*(_neighbours(seed, lookups, hops, recent) for seed in seeds))
     return [neighbour for group in found for neighbour in group]
 
 
@@ -59,8 +87,14 @@ def closest(neighbours: Sequence[Neighbour], count: int) -> list[str]:
 
 
 async def _neighbours(
-    seed: SeedArtist, lookups: Sequence[Lookup], hops: Literal[1, 2]
+    seed: SeedArtist,
+    lookups: Sequence[Lookup],
+    hops: Literal[1, 2],
+    recent: RecentNeighbours | None,
 ) -> list[Neighbour]:
+    key = (seed.mbid, seed.name) if seed.mbid and hops == 2 else None
+    if recent and key and (paths := recent.get(key)):
+        return paths
     for lookup in lookups:
         try:
             first_hop = await lookup(seed)
@@ -73,16 +107,20 @@ async def _neighbours(
             # The second hop stays on the source that answered, so a dead one costs a single call.
             sources = first_hop[:SECOND_HOP_FROM]
             second_hop = await asyncio.gather(*(_second_hop(a, lookup) for a in sources))
-            return _ranked(seed, first_hop, second_hop)
+            paths = _ranked(seed, first_hop, [group or [] for group in second_hop])
+            # A failed lookup or a fallback must never delay a retry of the primary source.
+            if recent and key and lookup is lookups[0] and None not in second_hop:
+                recent.put(key, paths)
+            return paths
     return []
 
 
-async def _second_hop(artist: SimilarArtist, lookup: Lookup) -> list[SimilarArtist]:
+async def _second_hop(artist: SimilarArtist, lookup: Lookup) -> list[SimilarArtist] | None:
     try:
         return await lookup(artist)
     except (listenbrainz.ListenBrainzError, lastfm.LastfmError) as exc:
         logger.warning("Similar Artists failed: %s", exc)
-        return []
+        return None
 
 
 def _ranked(

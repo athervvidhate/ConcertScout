@@ -579,6 +579,7 @@ async def test_artist_metadata_reads_type_area_and_strongest_tags_first_and_cach
     assert await listenbrainz.artist_metadata(down, FakeAsyncRedis(), ["m1"]) == {}
 
 
+@pytest.mark.usefixtures("november_catalog_clock")
 async def test_catalog_lists_every_artist_once_with_settled_ids() -> None:
     redis = FakeAsyncRedis()
     listing = jambase.Listing(
@@ -892,6 +893,7 @@ async def run_sync(
     return await sync.run(services, MOMENT)
 
 
+@pytest.mark.usefixtures("november_catalog_clock")
 async def test_sync_embeds_new_catalog_artists_and_never_blocks_on_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -987,3 +989,18 @@ async def test_supabase_stores_scores_exactly_by_pool_and_keeps_vectors_server_o
         ]
         for name, body in bodies:
             assert rest.post(f"/rpc/{name}", json=body).status_code in (401, 403)
+
+
+async def test_final_tag_batch_overlaps_semantic_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    patch_pipeline(monkeypatch, [concert("garage", "Garage Act")])
+    both_started = asyncio.Barrier(2)
+
+    async def lookup(*args: object) -> dict[str, Any]:
+        await both_started.wait()
+        return {}
+
+    monkeypatch.setattr(listenbrainz.TagFetch, "tags", lookup)
+    monkeypatch.setattr(embeddings, "pool_scores", lookup)
+    async with asyncio.timeout(2):
+        ids, _ = await poster_ids(FakeVectors(), HashingModel())
+    assert ids == ["garage"]

@@ -164,6 +164,7 @@ async def test_jsonld_client_is_polite_and_never_retries(status: int) -> None:
     assert "@" not in seen[0].headers["user-agent"]
 
 
+@pytest.mark.usefixtures("november_catalog_clock")
 async def test_venue_harvest_confirms_performers_via_musicbrainz_and_prunes_removed() -> None:
     room = venue("nowadays")
     first_html = """
@@ -239,6 +240,7 @@ async def test_venue_harvest_confirms_performers_via_musicbrainz_and_prunes_remo
     assert [c.name for c in found2] == ["Friday Club Night"]
 
 
+@pytest.mark.usefixtures("november_catalog_clock")
 async def test_eventbrite_harvest_preserves_adr_0002_and_sold_out_without_logging_tokens(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -269,6 +271,7 @@ async def test_eventbrite_harvest_preserves_adr_0002_and_sold_out_without_loggin
     assert await underground.find(redis, la_found[0].id) == la_found[0]
 
 
+@pytest.mark.usefixtures("november_catalog_clock")
 async def test_pool_reads_local_underground_store_without_live_scraping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -256,3 +256,82 @@ def test_genre_aliases_match_source_tags(typed: str, reported: str) -> None:
         (concert("b", tagged("b")),),
     )
     assert match is not None and match.signal == "tags"
+
+
+def test_a_tour_reads_each_artists_tags_once_without_losing_per_date_genre() -> None:
+    class Tags(dict[str, list[str]]):
+        reads = 0
+
+        def get(self, key: str, default: Any = None) -> Any:
+            self.reads += 1
+            return super().get(key, default)
+
+    tags = Tags({"tour": ["rock"]})
+    concerts = [
+        concert(day, Artist(name="Tour", mbid="tour", genre=day)) for day in ("Jazz", "Rock")
+    ]
+    scored = matching.score_concerts(concerts, Taste([], [], ["jazz"]), tags)
+    assert scored[0].match and scored[0].match.signal == "genre"
+    assert scored[1].match is None
+    assert tags.reads == 1
+
+
+def test_notable_stops_at_the_first_full_set_of_distinct_headliners(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(matching, "SHORTLIST_SIZE", 2)
+    seen: list[str] = []
+
+    def track(name: str) -> str:
+        seen.append(name)
+        return name.casefold()
+
+    monkeypatch.setattr(matching, "normalize", track)
+    rows = [
+        concert(str(i), Artist(name=name, mbid=str(i)))
+        for i, name in enumerate(["One", "ONE", "Two", "Three"])
+    ]
+    assert [c.concert.id for c in matching.notable(rows)] == ["0", "2"]
+    assert seen == ["One", "ONE", "Two"]
+
+
+def test_for_you_keeps_identity_precedence_and_uses_peer_support_to_break_ties() -> None:
+    taste = Taste(
+        [SEED],
+        [neighbour("Alias", 1, 1.0, mbid="other")],
+        [],
+        cobilling={SEED.name: [matching.CoBilledPeer(artist_key="Alias", weight=1)]},
+    )
+    by_id = Artist(name=SEED.name, mbid="other")
+    rows = [
+        concert("a", by_id),
+        concert("b", by_id, Artist(name="Alias")),
+        concert("c", Artist(name="Unknown")),
+    ]
+    hits = matching.matched_lineups(rows, taste)
+    assert [hit.concert.id for hit in hits] == ["a", "b"]
+    assert [hit.match for hit in hits] == [
+        hit.match for hit in matching.score_concerts(rows, taste, {})[:2]
+    ]
+    assert hits[1].match and hits[1].match.artist == "Alias"
+
+
+def test_pool_keeps_all_paths_to_an_alias_and_matches_by_id() -> None:
+    via_name = neighbour("The Opener", 2, 0.6, "same")
+    via_id = neighbour("Tour alias", 2, 0.2, "same")
+    linked = neighbour("Different spelling", 1, 0.5, "linked")
+    no_id = neighbour("No ID", 1, 0.5)
+    taste = Taste(
+        [SEED], [via_name, via_id, linked, no_id, neighbour("Missing", 2, 1.0, "missing")], []
+    )
+    rows = [
+        concert("a", Artist(name="Opener")),
+        concert("b", Artist(name="Alias", mbid="linked")),
+        concert("c", Artist(name="No ID")),
+    ]
+    reduced = matching.for_pool(taste, rows)
+    assert reduced.neighbours == [via_name, via_id, linked, no_id]
+    for one in rows:
+        assert matching.score_concerts([one], reduced, {}) == matching.score_concerts(
+            [one], taste, {}
+        )

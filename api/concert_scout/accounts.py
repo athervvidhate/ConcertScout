@@ -28,8 +28,6 @@ logger = logging.getLogger(__name__)
 
 PREFIX = "/account"
 MAX_IMPORT = 100
-# Ticketmaster allows a few calls a second, and the shared limiter spaces them anyway.
-IMPORT_CONCURRENCY = 4
 # Deleting an account asks for a sign-in this recent, so an unattended device cannot do it.
 RECENT_SIGN_IN = 10 * 60
 
@@ -211,19 +209,13 @@ def router(settings: Settings, client: httpx.AsyncClient, services: Services) ->
         body: ImportRequest, account: Annotated[Account, Depends(current_account)]
     ) -> Imported:
         """Moves a device's guest saves in at sign-in. Importing them again changes nothing."""
-        gate = asyncio.Semaphore(IMPORT_CONCURRENCY)
         unique = {save.concert_id: save for save in body.saves}
-
-        async def look_up(save: GuestSave) -> SavedConcert | None:
-            async with gate:
-                try:
-                    concert = await pool.find_concert(ticketmaster, redis, save.concert_id)
-                except (pool.ConcertNotFound, pool.SourceUnavailable):
-                    return None
-            return SavedConcert(concert=concert, reason=save.reason, grade=save.grade)
-
-        found = await asyncio.gather(*(look_up(save) for save in unique.values()))
-        saved = [s for s in found if s]
+        concerts = await pool.for_import(ticketmaster, redis, list(unique))
+        saved = [
+            SavedConcert(concert=concert, reason=save.reason, grade=save.grade)
+            for save, concert in zip(unique.values(), concerts, strict=True)
+            if concert
+        ]
         if saved:
             try:
                 await supabase.save(client, secret, account, saved)

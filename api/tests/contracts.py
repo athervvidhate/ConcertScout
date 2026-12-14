@@ -20,6 +20,7 @@ from concert_scout.sources import (
     listenbrainz,
     musicbrainz,
     spotify_catalog,
+    ticketmaster,
     venues,
 )
 
@@ -213,7 +214,7 @@ async def contract_concert(_: httpx.AsyncClient, __: object, concert_id: str) ->
     for concert in CONCERTS:
         if concert.id == concert_id:
             return concert
-    raise pool.ConcertNotFound
+    raise ticketmaster.ConcertNotFound
 
 
 async def contract_venue(
@@ -238,7 +239,7 @@ async def contract_venue(
 
 
 def install_sources(patch: pytest.MonkeyPatch) -> None:
-    patch.setattr(pool, "find_concert", contract_concert)
+    patch.setattr(ticketmaster, "find_concert", contract_concert)
     patch.setattr(venues, "lookup", contract_venue)
     patch.setattr(jev, "grade", contract_grades)
     patch.setattr(geocoder, "geocode", AsyncMock(return_value=PLACE))
