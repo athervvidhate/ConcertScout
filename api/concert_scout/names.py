@@ -1,6 +1,7 @@
 import re
 import unicodedata
 
+PUNCTUATION = re.compile(r"[^\w\s]")
 COLLAB_JOIN = re.compile(r"\s+(?:&|\+|/|x|with)\s+|\s*,\s+", re.IGNORECASE)
 MAX_COLLAB_NAMES = 6
 MAX_TITLE_NAME_LENGTH = 60
@@ -20,10 +21,12 @@ POSSESSIVE = re.compile(r"^(?P<name>.+?)['’]s\s+(?P<rest>.+)$", re.IGNORECASE)
 def normalize(name: str, keep: str = "") -> str:
     """The form two spellings of one Artist's name share, for joins and cache keys. Symbols in
     `keep` stay, for a caller that must tell "Omar+" from "Omar"."""
-    decomposed = unicodedata.normalize("NFKD", name)
-    unaccented = "".join(c for c in decomposed if not unicodedata.combining(c))
-    words = unaccented.casefold().replace("&", " and ")
-    bare = " ".join(re.sub(rf"[^\w\s{re.escape(keep)}]", "", words).split())
+    if not name.isascii():
+        decomposed = unicodedata.normalize("NFKD", name)
+        name = "".join(c for c in decomposed if not unicodedata.combining(c))
+    words = name.casefold().replace("&", " and ")
+    strip = re.compile(rf"[^\w\s{re.escape(keep)}]") if keep else PUNCTUATION
+    bare = " ".join(strip.sub("", words).split())
     # A name that is all punctuation, such as "!!!", keeps it rather than becoming empty.
     return bare.removeprefix("the ") or " ".join(words.split())
 

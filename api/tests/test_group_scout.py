@@ -111,15 +111,15 @@ def test_score_group_concerts_ranks_shared_fit_above_solo_favorite() -> None:
         ),
     }
 
-    _, picks = group_scout.score_group_concerts([solo_maya, shared], [maya, sam], tastes)
-    assert [p.concert.id for p in picks] == ["shared", "solo-maya"]
-    assert picks[0].everyone_fits is True
-    assert picks[1].everyone_fits is False
-    assert [(m.name, m.badge, m.via) for m in picks[0].member_matches] == [
+    ranking = group_scout.score_group_concerts([solo_maya, shared], [maya, sam], tastes)
+    assert [p.concert_id for p in ranking.ranked] == ["shared", "solo-maya"]
+    assert ranking.ranked[0].everyone_fits is True
+    assert ranking.ranked[1].everyone_fits is False
+    assert [(m.name, m.badge, m.via) for m in ranking.ranked[0].member_matches] == [
         ("Maya", "Similar", "Khruangbin"),
         ("Sam", "Similar", "Bonobo"),
     ]
-    assert [(m.name, m.badge, m.matched_artist) for m in picks[1].member_matches] == [
+    assert [(m.name, m.badge, m.matched_artist) for m in ranking.ranked[1].member_matches] == [
         ("Maya", "Named", "Khruangbin"),
     ]
 
@@ -146,13 +146,13 @@ def test_per_member_badges_reflect_honest_source_signals() -> None:
         semantic={"bicep": 0.85},
     )
 
-    _, picks = group_scout.score_group_concerts(
+    ranking = group_scout.score_group_concerts(
         [c_seed, c_sim, c_cobill, c_sem, c_tag],
         [member],
         {"m1": taste},
         artist_tags={"mbid-local": ["psychedelic funk"]},
     )
-    badges = {p.concert.id: p.member_matches[0].badge for p in picks}
+    badges = {p.concert_id: p.member_matches[0].badge for p in ranking.ranked}
     assert badges == {
         "c-seed": "Named",
         "c-sim": "Similar",
@@ -186,17 +186,17 @@ def test_constraints_intersect_dates_and_enforce_adr_0002_strict_price_cap() -> 
         max_price=50,
     )
 
-    effective, picks = group_scout.score_group_concerts(
+    ranking = group_scout.score_group_concerts(
         [early, middle_ok, middle_expensive, middle_unpriced, late],
         [maya, sam],
         {"m1": matching.Taste([], [], []), "m2": matching.Taste([], [], [])},
     )
-    assert effective.dates_conflict is False
-    assert effective.start_date == DAY + dt.timedelta(days=2)
-    assert effective.end_date == DAY + dt.timedelta(days=5)
-    assert effective.max_price == 50
+    assert ranking.effective.dates_conflict is False
+    assert ranking.effective.start_date == DAY + dt.timedelta(days=2)
+    assert ranking.effective.end_date == DAY + dt.timedelta(days=5)
+    assert ranking.effective.max_price == 50
     # Missing price (mid-none) must NEVER pass a strict max_price cap (ADR 0002).
-    assert [p.concert.id for p in picks] == ["mid-ok"]
+    assert [p.concert_id for p in ranking.ranked] == ["mid-ok"]
 
 
 def test_disjoint_member_dates_flag_conflict_and_fall_back_to_union_window() -> None:
@@ -214,15 +214,15 @@ def test_disjoint_member_dates_flag_conflict_and_fall_back_to_union_window() -> 
         end_date=DAY + dt.timedelta(days=12),
     )
 
-    effective, picks = group_scout.score_group_concerts(
+    ranking = group_scout.score_group_concerts(
         [c1, c2],
         [maya, sam],
         {"m1": matching.Taste([], [], []), "m2": matching.Taste([], [], [])},
     )
-    assert effective.dates_conflict is True
-    assert effective.start_date == DAY
-    assert effective.end_date == DAY + dt.timedelta(days=12)
-    assert {p.concert.id for p in picks} == {"c1", "c2"}
+    assert ranking.effective.dates_conflict is True
+    assert ranking.effective.start_date == DAY
+    assert ranking.effective.end_date == DAY + dt.timedelta(days=12)
+    assert {p.concert_id for p in ranking.ranked} == {"c1", "c2"}
 
 
 def test_consensus_in_requires_at_least_two_members_all_voting_in() -> None:
@@ -235,10 +235,10 @@ def test_consensus_in_requires_at_least_two_members_all_voting_in() -> None:
         "m2": matching.Taste([SeedArtist(name="Act A")], [], []),
     }
 
-    _, solo_picks = group_scout.score_group_concerts(
+    solo_picks = group_scout.tally_votes(
+        group_scout.score_group_concerts([c1], [maya], tastes),
         [c1],
         [maya],
-        tastes,
         votes=[
             group_scout.GroupVote(
                 room_id="r", member_id="m1", concert_id="c1", vote="in", updated_at=now
@@ -247,10 +247,10 @@ def test_consensus_in_requires_at_least_two_members_all_voting_in() -> None:
     )
     assert solo_picks[0].consensus_in is False
 
-    _, pair_picks = group_scout.score_group_concerts(
+    pair_picks = group_scout.tally_votes(
+        group_scout.score_group_concerts([c1], [maya, sam], tastes),
         [c1],
         [maya, sam],
-        tastes,
         votes=[
             group_scout.GroupVote(
                 room_id="r", member_id="m1", concert_id="c1", vote="in", updated_at=now
@@ -603,3 +603,57 @@ async def test_supabase_group_scout_rls_and_cascade(monkeypatch: pytest.MonkeyPa
         assert [m["id"] for m in left.json()["members"]] == [maya_id]
         pick_one = next(p for p in left.json()["picks"] if p["concert"]["id"] == "contract-one")
         assert pick_one["vote_counts"] == {"in": 0, "maybe": 0, "pass": 0}
+
+
+async def test_votes_refresh_without_rebuilding_taste_but_profile_changes_rerank(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resolve = AsyncMock(return_value=SeedArtist(name="Contract Artist"))
+    monkeypatch.setattr(group_scout.musicbrainz, "resolve", resolve)
+    data = (
+        await client.post(
+            "/groups",
+            json={
+                "place": "SF",
+                "member_name": "Maya",
+                "artists": ["Contract Artist"],
+                "time_zone": "UTC",
+            },
+        )
+    ).json()
+    url = "/groups/" + data["room"]["id"]
+    member = data["member_id"]
+    vote = {"member_id": member, "concert_id": "contract-one", "vote": "in"}
+    await client.put(url + "/votes", json=vote)
+    room = (await client.get(url)).json()
+    assert room["picks"][0]["member_votes"] == {member: "in"}
+    assert resolve.await_count == 1
+    resolve.return_value = SeedArtist(name="Second Contract Artist")
+    updated = await client.patch(
+        url + "/members/" + member, json={"artists": ["Second Contract Artist"]}
+    )
+    assert updated.json()["picks"][0]["concert"]["id"] == "contract-two"
+    assert resolve.await_count == 2
+
+
+def test_only_current_members_can_keep_a_concert_below_the_cutoff_visible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(group_scout, "MAX_RANKED_PICKS", 1)
+    concerts = [_concert(key, "One") for key in ("a", "b", "c")]
+    members = [_member("m1", "Sam", ["One"])]
+    ranking = group_scout.score_group_concerts(concerts, members, {}, {})
+    votes = [
+        group_scout.GroupVote(
+            room_id="r",
+            member_id=member,
+            concert_id=concert,
+            vote="maybe",
+            updated_at=members[0].joined_at,
+        )
+        for member, concert in (("left", "b"), ("m1", "c"))
+    ]
+    picks = group_scout.tally_votes(ranking, concerts, members, votes)
+    assert [pick.concert.id for pick in picks] == ["a", "c"]
+    assert picks[1].member_votes == {"m1": "maybe"}

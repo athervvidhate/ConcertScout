@@ -68,7 +68,8 @@ const AVATAR_TONES = [
 ] as const;
 
 export function GroupRoom({ roomId }: { roomId: string }) {
-  const today = dateIn(viewerZone(), new Date());
+  const viewer = viewerZone();
+  const today = dateIn(viewer, new Date());
 
   const [room, setRoom] = useState<GroupRoomState | null>(null);
   const [memberId, setMemberId] = useState<string | null>(null);
@@ -957,6 +958,7 @@ export function GroupRoom({ roomId }: { roomId: string }) {
               {sortedPicks.map((pick) => (
                 <GroupConcertCard
                   key={pick.concert.id}
+                  viewer={viewer}
                   pick={pick}
                   currentMemberId={currentMember?.id ?? null}
                   memberNameById={memberNameById}
@@ -974,12 +976,14 @@ export function GroupRoom({ roomId }: { roomId: string }) {
 
 function GroupConcertCard({
   pick,
+  viewer,
   currentMemberId,
   memberNameById,
   voting,
   onVote,
 }: {
   pick: GroupPick;
+  viewer: string;
   currentMemberId: string | null;
   memberNameById: Map<string, string>;
   voting: boolean;
@@ -990,7 +994,7 @@ function GroupConcertCard({
     ? concert.name
     : concert.artists[0]?.name || concert.name;
   const subtitle = concert.festival ? null : showTitle(concert, primaryName);
-  const timeText = formatConcertTime(concert);
+  const timeText = formatConcertTime(concert, viewer);
   const locationText = [concert.venue, concert.city, concert.region].filter(Boolean).join(", ");
   const myVote = currentMemberId ? pick.member_votes[currentMemberId] : undefined;
 

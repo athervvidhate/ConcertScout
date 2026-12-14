@@ -1,6 +1,9 @@
 """Artist autocomplete and related-Artist follow-up contracts."""
 
+import asyncio
 import datetime as dt
+import json
+from typing import cast
 from unittest.mock import AsyncMock
 
 import httpx
@@ -176,6 +179,62 @@ async def test_suggest_validation_and_visitor_limit(monkeypatch: pytest.MonkeyPa
     assert second.status_code == 200
     assert third.status_code == 429
     assert third.json()["code"] == "visitor_limit"
+
+
+async def test_related_builds_the_catalog_once_and_reads_only_selected_peers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    day = dt.datetime.now(dt.UTC).date() + dt.timedelta(days=5)
+    listings = [
+        _listing("jambase:1", ["First", "Opener"], day),
+        _listing("jambase:2", ["Second", "Guest"], day),
+        _listing("jambase:3", ["Unrelated", "Other room"], day),
+    ]
+
+    async def read_listings(*_: object) -> list[jambase.Listing]:
+        await asyncio.sleep(0)  # Other picks can reach the same cold cache.
+        return listings
+
+    async def resolve(_: object, __: object, name: str) -> SeedArtist:
+        return SeedArtist(name="First" if name == "Alias" else name)
+
+    reads = AsyncMock(side_effect=read_listings)
+    monkeypatch.setattr(catalog, "busiest_cells", AsyncMock(return_value=["cell"]))
+    monkeypatch.setattr(catalog, "listings_in", reads)
+    monkeypatch.setattr(musicbrainz, "resolve", resolve)
+    replies: list[object] = []
+
+    class RecordingRedis(FakeAsyncRedis):
+        async def execute_command(self, *args: object, **kwargs: object) -> object:
+            reply = cast(object, await super().execute_command(*args, **kwargs))  # pyright: ignore[reportUnknownMemberType]
+            replies.append(reply)
+            return reply
+
+    redis = RecordingRedis()
+    params = {"names": ["Alias", "Second", "Unknown"]}
+    async with api_for(redis) as api:
+        cold = await api.get("/artists/related", params=params)
+        replies.clear()
+        warm = await api.get("/artists/related", params=params)
+
+    assert cold.json() == warm.json() == {"artists": ["Opener", "Guest"]}
+    reads.assert_awaited_once()
+    assert "Opener" in repr(replies) and "Other room" not in repr(replies)
+    ttl = await redis.ttl(suggest.COBILLING_INDEX_KEY)
+    assert 0 < ttl <= suggest.CATALOG_INDEX_TTL.total_seconds()
+
+
+async def test_related_reuses_an_empty_catalog_across_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cells = AsyncMock(return_value=[])
+    monkeypatch.setattr(catalog, "busiest_cells", cells)
+    async with api_for() as api:
+        response = await api.get(
+            "/artists/related", params={"names": [f"Pick {i}" for i in range(8)]}
+        )
+    assert response.json() == {"artists": []}
+    cells.assert_awaited_once()
 
 
 async def test_related_blends_listenbrainz_and_cobilling_and_excludes_selected(
@@ -358,3 +417,37 @@ async def test_related_validation_and_visitor_limit(monkeypatch: pytest.MonkeyPa
     assert second.status_code == 200
     assert third.status_code == 429
     assert third.json()["code"] == "visitor_limit"
+
+
+async def test_distinct_queries_reuse_only_the_current_catalog_spellings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis = FakeAsyncRedis()
+
+    async def replace_index(names: list[str]) -> None:
+        await redis.set(suggest.CATALOG_INDEX_KEY, json.dumps({"names": names}))
+
+    original = suggest.normalize
+    seen: list[str] = []
+
+    def track(name: str) -> str:
+        if name == "Never Selected":
+            seen.append(name)
+        return original(name)
+
+    monkeypatch.setattr(suggest, "normalize", track)
+    monkeypatch.setattr(suggest, "musicbrainz_suggest", AsyncMock(return_value=[]))
+    async with api_for(redis) as api:
+        await replace_index(["Never Selected", "The María Band", "Tina Marí"])
+        assert (await api.get("/artists/suggest", params={"q": "mari"})).json()["artists"] == [
+            "The María Band",
+            "Tina Marí",
+        ]
+        assert (await api.get("/artists/suggest", params={"q": "band"})).json()["artists"] == [
+            "The María Band"
+        ]
+        assert len(seen) == 1
+        await replace_index(["New Show"])
+        assert (await api.get("/artists/suggest", params={"q": "show"})).json()["artists"] == [
+            "New Show"
+        ]

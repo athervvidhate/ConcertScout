@@ -362,7 +362,7 @@ def test_matching_folds_followed_venues_and_deduplicates_with_artists() -> None:
             city="Chicago",
         ),
     ]
-    found = alerts.matching(CONCERTS, followed_artists, followed_venues)
+    found = alerts.AlertPool(CONCERTS).matching(followed_artists, followed_venues)
     assert [c.id for c in found] == ["contract-one", "contract-two", "contract-three"]
 
 

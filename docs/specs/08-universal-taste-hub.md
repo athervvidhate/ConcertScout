@@ -52,7 +52,7 @@ Any visitor can paste a public or unlisted YouTube or YouTube Music playlist URL
   - `DELETE /account/taste` → clears it.
   - `POST /account/for-you` → body `{near?, time_zone}`. Reads the Account's own Taste Profile server-side, so the browser sends no names. With no `near`, it uses the Alert place; with neither, it answers `for_you_needs_place`.
   - `POST /for-you` → the same shelf for a guest, from `{artists, near, time_zone}`. Nothing is kept.
-  - The shelf looks 60 days ahead in the cached local pool. An Artist matches by exact normalized Lineup name, a one-hop similar Artist of the top 5, or a Co-Billing peer of the top 5 (`matching.score_concerts`; genre and tag signals are dropped). Exact names come first, then by score, the Taste's own order and date. At most 3 dates per Artist and 20 Concerts. Each row names its `signal` and the Taste Artist it comes `via`.
+  - The shelf looks 60 days ahead in the cached local pool. An Artist matches by exact normalized Lineup name, a one-hop similar Artist of the top 5, or a Co-Billing peer of the top 5 (`matching.matched_lineups` skips genre and tag scoring). Exact names come first, then by score, the Taste's own order and date. At most 3 dates per Artist and 20 Concerts. Each row names its `signal` and the Taste Artist it comes `via`.
 - **Sync**: on sign-in the newer of the device's Taste and the Account's Taste Profile wins; afterwards a change or Remove on the device follows to the Account. Deleting the Account deletes the row with it.
 - **Home experience**: Any visitor (guest with saved local Taste or signed-in Account with `taste_profiles` + place/Alert place) sees a **"For You near [Place]"** shelf on home—eliminating the Spotify-only cliff.
 

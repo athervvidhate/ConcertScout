@@ -209,7 +209,7 @@ async def concerts_near(
             members = await redis.smembers(_state_key(place.state_code or ""))
             cells = _texts(members)
         else:
-            cells = catalog.cells_around(place)
+            cells = await catalog.populated_cells(redis, CELLS, place)
         spans = clock.months(first, last)
         listings = await _read(redis, (_month_key(c, m) for c in cells for m in spans))
     except RedisError as exc:

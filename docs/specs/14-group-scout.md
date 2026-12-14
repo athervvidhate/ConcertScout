@@ -32,6 +32,8 @@ Group ranking is deterministic and makes zero LLM calls:
    A Concert that excites everyone (e.g. `[0.7, 0.7]` $\to 0.75$) beats one that only fits half the group (`[1.0, 0.0]` $\to 0.23$).
 4. **Honest match badges**: Each Concert renders per-member badges directly from the member's winning signal—`Named`, `Similar`, `Co-billed`, `Sounds close`, or `Style match`—plus the matched Artist and seed `via` when present. No numeric score appears in the UI.
 
+Redis keeps the ranking for up to one minute or until the room expires, whichever comes first. A change to the day, room or members triggers a fresh ranking. Each response applies current votes, including votes on eligible Concerts below the cutoff.
+
 ## 4. Live voting and calendar lock-in
 
 - Members vote `In`, `Maybe`, or `Pass` on any Concert in the room (`PUT /groups/{id}/votes`), verified server-side against both the room's member list and source Concert pool.

@@ -31,10 +31,18 @@ async def read_many[T: BaseModel](redis: Redis, keys: list[str], model: type[T])
         return {}
     try:
         values = await redis.mget(keys)
-        return {k: model.model_validate_json(v) for k, v in zip(keys, values, strict=True) if v}
-    except (RedisError, ValidationError) as exc:
+    except RedisError as exc:
         logger.warning("Cache read failed: %s", type(exc).__name__)
         return {}
+    hits: dict[str, T] = {}
+    for key, raw in zip(keys, values, strict=True):
+        if raw:
+            try:
+                hits[key] = model.model_validate_json(raw)
+            except ValidationError:
+                # One stale record should only cost one source lookup.
+                continue
+    return hits
 
 
 async def write(redis: Redis, key: str, value: BaseModel, ttl: dt.timedelta) -> None:

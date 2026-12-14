@@ -531,3 +531,36 @@ async def test_sculpt_respects_spend_cap_and_search_off() -> None:
         off = await api.post(f"/search/{sid}/sculpt", json={})
         assert off.status_code == 503
         assert off.json()["code"] == "search_off"
+
+
+async def test_sculpt_only_looks_up_metadata_for_the_saved_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sculpt, "MAX_POOL_SIZE", 1)
+    _seed_pool(monkeypatch, [_concert("c1", "One"), _concert("c2", "Two", venue="Elsewhere")])
+    redis = FakeAsyncRedis()
+    await redis.set("artist:lastfm:two", ArtistProfile(name="Two", listeners=123).model_dump_json())
+    await redis.set(
+        venues.cache_key("Elsewhere", "San Francisco"),
+        venues.VenueCharacter(
+            name="Elsewhere", city="San Francisco", tier="Intimate club"
+        ).model_dump_json(),
+    )
+    app = create_app(settings_with(), httpx.MockTransport(forbidden_http), redis, contract_model())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as api:
+        search_id, _ = await _run_search(api)
+    session = await sculpt.load_session(redis, search_id)
+    assert [c.id for c in session.pool] == ["c1"]
+    assert session.artist_listeners == {}
+    assert session.venue_tiers == {}
+
+
+def test_no_popularity_data_keeps_every_candidate_without_consulting_their_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected(name: str) -> str:
+        raise AssertionError(name)
+
+    rows = [matching.Candidate(concert=_concert("c1", "One"))]
+    monkeypatch.setattr(sculpt, "normalize", unexpected)
+    assert sculpt.apply_discovery(rows, "deep_cuts", {}, {}) == rows

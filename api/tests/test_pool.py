@@ -1,6 +1,7 @@
 """Pool contracts at the typed Ticketmaster adapter boundary."""
 
 import datetime as dt
+from typing import cast
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
@@ -359,3 +360,95 @@ async def test_a_musicbrainz_outage_leaves_titles_unread_and_the_pool_intact(
     ):
         found = await pool.find_concerts(client, names, FakeAsyncRedis(), PLACE, [], DAY, DAY, NOW)
     assert [c.id for c in found] == ["list"] and found[0].artists == []
+
+
+async def test_wide_search_skips_unpopulated_cells_in_both_stores(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from redis.asyncio.client import Pipeline
+
+    from concert_scout import catalog, underground
+
+    redis = FakeAsyncRedis()
+    place = PLACE.model_copy(update={"radius_miles": 500})
+    cell = catalog.cell_of(PLACE.lat, PLACE.lon)
+    await redis.sadd(catalog.CELLS, cell)
+    await redis.sadd(underground.CELLS, cell)
+    reads: list[str] = []
+    original = Pipeline.hvals
+
+    def record(pipe: Pipeline, key: str) -> object:
+        reads.append(key)
+        return original(pipe, key)
+
+    monkeypatch.setattr(Pipeline, "hvals", record)
+    for store in (catalog, underground):
+        reads.clear()
+        await store.concerts_near(redis, place, DAY, DAY, NOW)
+        assert reads and all(f":{cell}:" in key for key in reads)
+        assert len(reads) <= 2  # The previous day can be in a different month.
+
+
+def test_without_secondary_listings_the_pool_needs_no_artist_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unexpected(_: str) -> str:
+        raise AssertionError("No duplicate candidates to look up")
+
+    monkeypatch.setattr(pool, "normalize", unexpected)
+    assert pool.merge_sources(CONCERTS, []) == CONCERTS
+
+
+def test_unbilled_merge_only_indexes_the_dates_and_venues_it_can_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    head = CONCERTS[0].model_copy(update={"name": "Show", "venue": "Fox Theater", "image": None})
+    later = CONCERTS[1].model_copy(update={"venue": "Unrelated Hall"})
+    extra = head.model_copy(
+        update={
+            "id": "new",
+            "artists": [],
+            "venue": "Fox Stage",
+            "image": "https://example.com/show.jpg",
+        }
+    )
+    original = pool.normalize
+
+    def checked(text: str) -> str:
+        assert text not in {later.venue, *(a.name for a in head.artists)}
+        return original(text)
+
+    monkeypatch.setattr(pool, "normalize", checked)
+    merged = pool.merge_sources([head, later], [extra])
+    assert [c.id for c in merged] == [head.id, later.id]
+    assert merged[0].image == extra.image
+
+
+async def test_guest_import_reads_ticketmaster_once_and_keeps_source_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class RecordingRedis(FakeAsyncRedis):
+        async def execute_command(self, *args: object, **kwargs: object) -> object:
+            commands.append(str(args[0]).upper())
+            return cast(object, await super().execute_command(*args, **kwargs))  # pyright: ignore[reportUnknownMemberType]
+
+    commands: list[str] = []
+    redis = RecordingRedis()
+    first, second = CONCERTS[:2]
+    await redis.set("concert:" + first.id, first.model_dump_json())
+    await redis.set("concert:gone", "broken")
+    await redis.set("concert:jambase:gone", first.model_dump_json())
+    commands.clear()
+
+    async def fetch(_: object, __: object, key: str) -> Concert:
+        if key == "gone":
+            raise ticketmaster.ConcertNotFound
+        assert key == second.id
+        return second
+
+    monkeypatch.setattr(ticketmaster, "find_concert", fetch)
+    async with ticketmaster.make_client("unused", httpx.MockTransport(forbidden_http)) as client:
+        found = await pool.for_import(client, redis, [second.id, "gone", first.id, "jambase:gone"])
+    assert found == [second, None, first, None]
+    assert commands.count("MGET") == 1
+    assert "GET" not in commands

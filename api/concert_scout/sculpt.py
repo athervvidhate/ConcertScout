@@ -82,90 +82,6 @@ class SessionExpired(Exception):
     """The pool session for this Search ID is missing or older than 30 minutes."""
 
 
-class StoredNeighbour(BaseModel):
-    name: str
-    mbid: str | None = None
-    hops: Literal[1, 2]
-    closeness: float
-    seed: str
-
-
-class StoredCoBilledPeer(BaseModel):
-    artist_key: str
-    weight: float
-    shared_shows: int = 1
-
-
-class StoredTaste(BaseModel):
-    """Serializable Taste snapshot kept in `session:{search_id}`. No Spotify data."""
-
-    seeds: list[SeedArtist] = []
-    neighbours: list[StoredNeighbour] = []
-    tags: list[str] = []
-    genres: list[str] = []
-    cobilling: dict[str, list[StoredCoBilledPeer]] = {}
-    semantic: dict[str, float] = {}
-
-    @classmethod
-    def from_taste(cls, taste: matching.Taste) -> StoredTaste:
-        return cls(
-            seeds=list(taste.seeds),
-            neighbours=[
-                StoredNeighbour(
-                    name=n.name,
-                    mbid=n.mbid,
-                    hops=n.hops,
-                    closeness=n.closeness,
-                    seed=n.seed,
-                )
-                for n in taste.neighbours
-            ],
-            tags=list(taste.tags),
-            genres=list(taste.genres),
-            cobilling={
-                seed: [
-                    StoredCoBilledPeer(
-                        artist_key=p.artist_key,
-                        weight=p.weight,
-                        shared_shows=p.shared_shows,
-                    )
-                    for p in peers
-                ]
-                for seed, peers in taste.cobilling.items()
-            },
-            semantic=dict(taste.semantic),
-        )
-
-    def to_taste(self) -> matching.Taste:
-        return matching.Taste(
-            seeds=list(self.seeds),
-            neighbours=[
-                matching.Neighbour(
-                    name=n.name,
-                    mbid=n.mbid,
-                    hops=n.hops,
-                    closeness=n.closeness,
-                    seed=n.seed,
-                )
-                for n in self.neighbours
-            ],
-            tags=list(self.tags),
-            genres=list(self.genres),
-            cobilling={
-                seed: [
-                    matching.CoBilledPeer(
-                        artist_key=p.artist_key,
-                        weight=p.weight,
-                        shared_shows=p.shared_shows,
-                    )
-                    for p in peers
-                ]
-                for seed, peers in self.cobilling.items()
-            },
-            semantic=dict(self.semantic),
-        )
-
-
 class PoolSession(BaseModel):
     """Short-lived Search pool kept in Redis for Sculpting.
 
@@ -176,7 +92,7 @@ class PoolSession(BaseModel):
     pool: list[Concert]
     artist_tags: dict[str, list[str]] = {}
     query_embedding: list[float] | None = None
-    taste: StoredTaste = Field(default_factory=StoredTaste)
+    taste: matching.Taste
     grades: dict[str, int] = {}
     reasons: dict[str, str] = {}
     artist_listeners: dict[str, int] = {}
@@ -244,49 +160,51 @@ async def load_cached_metadata(
 
     Makes zero external network calls and fails soft on Redis errors.
     """
-    artist_keys: list[str] = []
-    seen_artists: set[str] = set()
-    venue_pairs: list[tuple[str, str]] = []
-    seen_venues: set[str] = set()
+    artist_keys: dict[str, None] = {}
+    venue_keys: dict[str, str] = {}
     for concert in concerts:
+        if len(artist_keys) == len(venue_keys) == MAX_METADATA_KEYS:
+            break
         for artist in concert.artists:
-            norm = normalize(artist.name)
-            if norm and norm not in seen_artists and len(artist_keys) < MAX_METADATA_KEYS:
-                seen_artists.add(norm)
-                artist_keys.append(norm)
-        if concert.venue:
+            if len(artist_keys) == MAX_METADATA_KEYS:
+                break
+            if norm := normalize(artist.name):
+                artist_keys[norm] = None
+        if concert.venue and len(venue_keys) < MAX_METADATA_KEYS:
             vkey = venues.venue_key(concert.venue, concert.city)
-            if vkey and vkey not in seen_venues and len(venue_pairs) < MAX_METADATA_KEYS:
-                seen_venues.add(vkey)
-                venue_pairs.append((vkey, venues.cache_key(concert.venue, concert.city)))
+            if vkey and vkey not in venue_keys:
+                venue_keys[vkey] = venues.cache_key(concert.venue, concert.city)
+
+    keys = [f"artist:lastfm:{key}" for key in artist_keys]
+    keys.extend(venue_keys.values())
+    if not keys:
+        return {}, {}
+    try:
+        values = await redis.mget(keys)
+    except RedisError as exc:
+        logger.warning("Cached sculpt metadata unavailable: %s", type(exc).__name__)
+        return {}, {}
 
     listeners: dict[str, int] = {}
     tiers: dict[str, venues.VenueTier] = {}
-    try:
-        if artist_keys:
-            raw_artists = await redis.mget([f"artist:lastfm:{key}" for key in artist_keys])
-            for key, raw in zip(artist_keys, raw_artists, strict=True):
-                if not raw:
-                    continue
-                try:
-                    profile = ArtistProfile.model_validate_json(raw)
-                except ValueError:
-                    continue
-                if profile.listeners is not None:
-                    listeners[key] = profile.listeners
-        if venue_pairs:
-            raw_venues = await redis.mget([ckey for _, ckey in venue_pairs])
-            for (vkey, _), raw in zip(venue_pairs, raw_venues, strict=True):
-                if not raw:
-                    continue
-                try:
-                    character = venues.VenueCharacter.model_validate_json(raw)
-                except ValueError:
-                    continue
-                if character.tier is not None:
-                    tiers[vkey] = character.tier
-    except RedisError as exc:
-        logger.warning("Cached sculpt metadata unavailable: %s", type(exc).__name__)
+    for key, raw in zip(artist_keys, values[: len(artist_keys)], strict=True):
+        if not raw:
+            continue
+        try:
+            profile = ArtistProfile.model_validate_json(raw)
+        except ValueError:
+            continue
+        if profile.listeners is not None:
+            listeners[key] = profile.listeners
+    for vkey, raw in zip(venue_keys, values[len(artist_keys) :], strict=True):
+        if not raw:
+            continue
+        try:
+            character = venues.VenueCharacter.model_validate_json(raw)
+        except ValueError:
+            continue
+        if character.tier is not None:
+            tiers[vkey] = character.tier
     return listeners, tiers
 
 
@@ -324,7 +242,7 @@ def rocchio_shift(
 def _venue_tier_of(
     concert: Concert, venue_tiers: Mapping[str, venues.VenueTier]
 ) -> venues.VenueTier | None:
-    if not concert.venue:
+    if not venue_tiers or not concert.venue:
         return None
     key = venues.venue_key(concert.venue, concert.city)
     if key in venue_tiers:
@@ -409,7 +327,7 @@ def _popularity_signal(
 ) -> float | None:
     """Normalized popularity in [0, 1] from cached Last.fm listeners and verified venue tier."""
     signals: list[float] = []
-    if concert.artists:
+    if artist_listeners and concert.artists:
         listener_counts = [
             artist_listeners[key]
             for a in concert.artists
@@ -434,7 +352,7 @@ def apply_discovery(
     venue_tiers: Mapping[str, venues.VenueTier],
 ) -> list[matching.Candidate]:
     """Adjust candidate match scores along the Discovery curve (balanced / familiar / deep_cuts)."""
-    if discovery == "balanced":
+    if discovery == "balanced" or not (artist_listeners or venue_tiers):
         return list(candidates)
 
     adjusted: list[matching.Candidate] = []
@@ -497,7 +415,7 @@ async def _steered_taste(
     services: Services,
 ) -> tuple[matching.Taste, list[float] | None]:
     """Rocchio query shift + Co-Billing & ListenBrainz neighbour injection for boosted Artists."""
-    base = session.taste.to_taste()
+    base = session.taste
     excluded = {normalize(name) for name in req.exclude_artists}
 
     # Drop excluded Artists from seeds, neighbours and co-billing.
@@ -637,7 +555,7 @@ async def sculpt_poster(
             if taste_shifted:
                 taste, _ = await _steered_taste(session, req, filtered, services)
             else:
-                taste = session.taste.to_taste()
+                taste = session.taste
 
             use_taste = session.has_taste or bool(req.boost_artists)
             if use_taste and taste:

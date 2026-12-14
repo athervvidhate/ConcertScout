@@ -15,6 +15,13 @@ UPCOMING = dt.date.today() + dt.timedelta(days=14)
 CHICAGO = Place(name="Chicago, IL, United States of America", lat=41.8755616, lon=-87.6244212)
 
 
+@pytest.fixture
+def november_catalog_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fake Redis checks absolute month expiries against the wall clock, even in a replay."""
+    captured = dt.datetime(2026, 11, 7, 20, tzinfo=dt.UTC)
+    monkeypatch.setattr("time.time", captured.timestamp)
+
+
 @pytest.fixture(autouse=True)
 def fast_limiter(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> None:
     if request.node.get_closest_marker("live"):

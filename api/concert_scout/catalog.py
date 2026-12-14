@@ -73,6 +73,14 @@ def cells_around(place: Place) -> list[str]:
     ]
 
 
+async def populated_cells(redis: Redis, index: str, place: Place) -> list[str]:
+    """Keep grid order, but skip every month of cells the source has never populated."""
+    cells = cells_around(place)
+    # redis-py leaves the values parameter untyped.
+    present = await redis.smismember(index, cells)  # pyright: ignore[reportUnknownMemberType]
+    return [cell for cell, found in zip(cells, present, strict=True) if found]
+
+
 def miles(lat: float, lon: float, other_lat: float, other_lon: float) -> float:
     a, b = math.radians(lat), math.radians(other_lat)
     value = (
@@ -86,10 +94,13 @@ async def store(
     redis: Redis, listings: Sequence[Listing], removed: Sequence[str], today: dt.date
 ) -> int:
     """Upsert one page. A listing without a date or coordinates cannot be found, so it leaves."""
-    placed = [
-        x for x in listings if x.concert.date and x.latitude is not None and x.longitude is not None
-    ]
-    gone = [*removed, *(x.concert.id for x in listings if x not in placed)]
+    placed: list[Listing] = []
+    gone = list(removed)
+    for item in listings:
+        if item.concert.date and item.latitude is not None and item.longitude is not None:
+            placed.append(item)
+        else:
+            gone.append(item.concert.id)
     ids = [x.concert.id for x in placed] + gone
     if not ids:
         return 0
@@ -238,7 +249,8 @@ async def busiest_cells(redis: Redis, first: dt.date, last: dt.date, count: int)
 async def listings_in(
     redis: Redis, cells: Iterable[str], first: dt.date, last: dt.date
 ) -> list[Listing]:
-    return await _read(redis, (_month_key(c, m) for c in cells for m in clock.months(first, last)))
+    months = clock.months(first, last)
+    return await _read(redis, (_month_key(c, m) for c in cells for m in months))
 
 
 async def all_artists(redis: Redis, today: dt.date) -> list[Artist]:
@@ -286,7 +298,7 @@ async def concerts_near(
             members = await redis.smembers(_state_key(place.state_code or ""))
             cells = _texts(members)
         else:
-            cells = cells_around(place)
+            cells = await populated_cells(redis, CELLS, place)
         listings = await listings_in(redis, cells, first, last)
         radius = place.radius_miles or DEFAULT_RADIUS_MILES
         concerts: list[Concert] = []

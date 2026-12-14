@@ -48,8 +48,19 @@ export function formatTime(time: string): string {
   return timeFormat.format(new Date(`1970-01-01T${time}Z`));
 }
 
+// Reuse the formatters, never the formatted offsets. A tour can cross a daylight saving change.
+const zoneFormats = new Map<string, Intl.DateTimeFormat>();
+const priceFormats = new Map<string, Intl.NumberFormat>();
+
 export function zoneName(zone: string, style: "short" | "longOffset", at: Date): string | undefined {
-  const parts = new Intl.DateTimeFormat("en-US", { timeZone: zone, timeZoneName: style }).formatToParts(at);
+  const key = `${style}:${zone}`;
+  let format = zoneFormats.get(key);
+  if (!format) {
+    format = new Intl.DateTimeFormat("en-US", { timeZone: zone, timeZoneName: style });
+    if (zoneFormats.size >= 64) zoneFormats.clear();
+    zoneFormats.set(key, format);
+  }
+  const parts = format.formatToParts(at);
   return parts.find(({ type }) => type === "timeZoneName")?.value;
 }
 
@@ -57,7 +68,7 @@ export function zoneName(zone: string, style: "short" | "longOffset", at: Date):
 export function formatConcertTime({ date, time, time_zone }: Concert, viewer = viewerZone()): string | undefined {
   if (!time) return undefined;
   const clock = formatTime(time);
-  if (!date || !time_zone) return clock;
+  if (!date || !time_zone || time_zone === viewer) return clock;
   // Treating the venue's clock as UTC lands within a day of the real moment, near enough to read a zone.
   const at = new Date(`${date}T${time}Z`);
   if (zoneName(viewer, "longOffset", at) === zoneName(time_zone, "longOffset", at)) return clock;
@@ -94,12 +105,18 @@ export function presaleLine({ general_sale, presales = [] }: Concert, now = new 
 }
 
 export function formatPrice({ min, max, currency }: Price, compact = false): string {
-  const format = new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency,
-    // Compact drops ".00", but a real price keeps its cents, so $38.30 never reads $38.3.
-    ...(compact && Number.isInteger(min) && Number.isInteger(max) ? { minimumFractionDigits: 0 } : {}),
-  });
+  const whole = compact && Number.isInteger(min) && Number.isInteger(max);
+  const key = `${currency}:${whole}`;
+  let format = priceFormats.get(key);
+  if (!format) {
+    format = new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency,
+      ...(whole ? { minimumFractionDigits: 0 } : {}),
+    });
+    if (priceFormats.size >= 64) priceFormats.clear();
+    priceFormats.set(key, format);
+  }
   return min === max ? format.format(min) : `${format.format(min)} to ${format.format(max)}`;
 }
 

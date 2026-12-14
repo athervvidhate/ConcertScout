@@ -100,13 +100,6 @@ def distinct(names: Sequence[str]) -> list[str]:
     return list(first.values())
 
 
-def _plain(concert: Concert) -> Concert:
-    """The Concert without its genres. A shared genre is not a reason, only a name is."""
-    plain = {"genre": None, "subgenre": None}
-    artists = [artist.model_copy(update=plain) for artist in concert.artists]
-    return concert.model_copy(update={"artists": artists})
-
-
 async def _seed(name: str, services: Services) -> SeedArtist:
     try:
         return await musicbrainz.resolve(services.musicbrainz, services.redis, name)
@@ -133,9 +126,8 @@ def shelf(
 ) -> list[ForYouConcert]:
     """The Concerts whose Lineup suits the Taste. Exact names come first, then the closest
     neighbours and bill-mates. Within a tie the Taste's own order decides, then the date."""
-    by_id = {concert.id: concert for concert in concerts}
     rank = {normalize(name): place for place, name in enumerate(names)}
-    candidates = matching.score_concerts([_plain(c) for c in concerts], taste, {})
+    candidates = matching.matched_lineups(concerts, taste)
     fits = [c for c in candidates if c.match and c.match.signal in SIGNALS]
 
     def order(item: matching.Candidate) -> tuple[float, int, dt.date]:
@@ -154,7 +146,7 @@ def shelf(
         dates[artist] += 1
         kept.append(
             ForYouConcert(
-                concert=by_id[item.concert.id],
+                concert=item.concert,
                 artist=match.artist,
                 signal=match.signal,  # pyright: ignore[reportArgumentType]
                 via=match.via or match.artist,
